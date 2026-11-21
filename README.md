@@ -1,6 +1,71 @@
 # pass2vaultwarden
 
-Migrate your [pass](https://www.passwordstore.org/) password store to [Bitwarden](https://bitwarden.com/) / [Vaultwarden](https://github.com/dani-garcia/vaultwarden) — including attachments.
+Migrate your [pass](https://www.passwordstore.org/) password store to [Bitwarden](https://bitwarden.com/) / [Vaultwarden](https://github.com/dani-garcia/vaultwarden) — including attachments — then **keep both in sync** and **tidy the vault** with `pvw`.
+
+## pvw — sync, organize, audit
+
+```bash
+pvw status                       # what changed since the last sync (decrypts nothing)
+pvw sync                         # compare and show the plan (dry run)
+pvw sync --apply                 # reconcile, asking per change
+pvw organize                     # suggest a <Scope>/<Category> folder layout -> pvw-organize-plan.json
+pvw organize --apply pvw-organize-plan.json [--pass] [--prune-empty-folders]
+pvw audit                        # reused / weak / duplicate / stale / http:// entries
+```
+
+**Privacy model.** Secrets are read with `pass show` / `bw list items`, compared in
+memory and written back with `pass insert` / `bw edit` (item JSON goes through
+stdin, never the command line). Output only ever shows entry paths and the
+*names* of fields that differ. The state file (`~/.local/state/pvw/`) holds
+paths, item ids, the sha256 of the *encrypted* `.gpg` file and revision dates —
+nothing derived from a secret. `audit` compares passwords via an HMAC keyed
+with a random per-run key.
+
+**How sync works.** Items are linked to pass entries by the `pass_entry` custom
+field written by the migration (or by matching `folder/name`). The state file
+remembers each pair as of the last sync, so later runs only decrypt entries
+that changed on either side, and can tell a deletion from a creation:
+
+| situation | action |
+|---|---|
+| pass changed, vault not | push pass → vault (old password kept in the item's history) |
+| vault changed, pass not | pull vault → pass (password-only changes keep the rest of the file verbatim) |
+| both changed / first run | `--prefer newest` (default, git commit time vs revisionDate), `pass`, `vault` or `ask` |
+| new on one side | created on the other (vault folder = pass directory) |
+| `pass mv` | vault item relinked (and moved if it still sat in the old folder) |
+| deleted on one side | deleted on the other — only with `--allow-delete` (vault: trash; pass: git history) |
+| migrated attachment notes | not compared; flagged `manual` if the pass entry changes |
+
+Unlock: reuses `$BW_SESSION`, or `--bw-password-cmd 'pass show bitwarden/master'`
+(also `$PVW_BW_PASSWORD_CMD`), or prompts. `pvw sync --check` exits 2 on drift.
+
+**Organize.** Rules match URI hosts, directories and names against a built-in
+category list (Banking, Shopping, Homelab, Infra, …); scope comes from the top
+pass directory (`personal` → `Personal`, `work` → `Work`). Personal keywords go
+in `~/.config/pvw/organize.toml`:
+
+```toml
+default_scope = "Personal"
+[scopes]
+personal = "Personal"
+work = "Work"
+[extra_rules]            # checked before the built-in rules
+Homelab = ["example.lan", "my-domain.tld"]
+[overrides]              # pass path or item name -> category
+"personal/http/foo.example" = "Media"
+```
+
+`--llm` asks a **local** Ollama model (default `qwen2.5:1.5b`, `$OLLAMA_HOST`)
+to place the items the rules could not. It receives only the item name, URI
+host and pass directory; non-local hosts are refused unless
+`--llm-allow-remote`. The plan is a JSON file you can edit before `--apply`;
+`--pass` also `pass mv`s the entries so both sides keep the same layout.
+
+```bash
+nix shell nixpkgs#ollama -c ollama serve &   # once
+ollama pull qwen2.5:1.5b
+pvw organize --llm -v
+```
 
 ## Features
 
