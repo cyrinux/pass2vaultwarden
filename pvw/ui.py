@@ -92,6 +92,8 @@ def make_decider(assume_yes: bool):
 
     def decide(a: P.Action) -> Optional[str]:
         if a.kind == P.CONFLICT:
+            if not sys.stdin.isatty():
+                return None  # unattended runs never guess: conflicts are skipped
             ans = _ask(f"{paint('conflict', '33;1')} {describe(a)}\n"
                        "  [p]ass wins / [v]ault wins / [s]kip / [q]uit: ", "pvsq")
             if ans == "q":

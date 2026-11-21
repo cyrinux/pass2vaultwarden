@@ -40,7 +40,7 @@ def main(argv):
     db = load()
     cmd = args[:2]
     if args[:1] == ["status"]:
-        return out({"serverUrl": "https://vault.test", "status": "unlocked"})
+        return out({"serverUrl": "https://vault.test", "userId": "u-1", "status": "unlocked"})
     if args[:1] == ["sync"]:
         return
     if cmd == ["list", "items"]:

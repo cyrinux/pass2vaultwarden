@@ -51,14 +51,17 @@ def weakness(pw: str, min_length: int, min_bits: float) -> str:
     if pw.lower() in COMMON or re.fullmatch(r"(.)\1+|\d{1,8}", pw):
         return "common/trivial"
     if len(pw) < min_length:
-        return f"short ({len(pw)} chars)"
+        return "too short"
     if estimate_bits(pw) < min_bits:
         return "low variety"
     return ""
 
 
 def _host(uri: str) -> str:
-    return (urlsplit(uri if "://" in uri else f"https://{uri}").hostname or "").lower()
+    try:
+        return (urlsplit(uri if "://" in uri else f"https://{uri}").hostname or "").lower()
+    except ValueError:  # malformed URI (e.g. "http://[abc")
+        return ""
 
 
 def _private(host: str) -> bool:

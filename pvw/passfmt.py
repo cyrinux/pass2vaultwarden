@@ -211,6 +211,59 @@ def render_pass_text(e: Entry) -> str:
     return "\n".join(lines) + "\n"
 
 
+def representable(e: Entry) -> bool:
+    """True when the entry survives render -> parse unchanged (safe to write to pass).
+
+    Not representable: multi-line or `otpauth://` field values, field names with a
+    colon or a reserved key (url, login, otp, ...), which pass would reinterpret.
+    """
+    back = parse_pass_text("", render_pass_text(e), kind=e.kind, infer_uri=False)
+    return diff(back, e) == ()
+
+
+_USER_LINE_RE = re.compile(r"^(\s*(?:login|user|username|name)\s*:\s*)(.*?)\s*$", re.I)
+
+
+def replace_username(text: str, new_username: str) -> Optional[str]:
+    """Swap the value of the first login/user line (keeps everything else)."""
+    lines = text.split("\n")
+    for i, line in enumerate(lines):
+        m = _USER_LINE_RE.match(line)
+        if m and i > (_password_index(lines) or 0):
+            if not new_username:
+                return "\n".join(lines[:i] + lines[i + 1 :])
+            return "\n".join(lines[:i] + [m.group(1) + new_username] + lines[i + 1 :])
+    idx = _password_index(lines)
+    if idx is None or idx == -1 or not new_username:
+        return None
+    return "\n".join(lines[: idx + 1] + [f"login: {new_username}"] + lines[idx + 1 :])
+
+
+def patch_text(path: str, text: str, target: Entry, changed: Tuple[str, ...]) -> Optional[str]:
+    """Minimal edit of `text` so it parses as `target`; None when not possible.
+
+    Prefers line patches (password / username), then a full re-render, but only
+    when the existing file is already in canonical form (nothing to lose).
+    """
+    patched: Optional[str] = text
+    for name in changed:
+        if patched is None:
+            break
+        if name == "password":
+            patched = replace_password(patched, target.password)
+        elif name == "username":
+            patched = replace_username(patched, target.username)
+        else:
+            patched = None
+    if patched is not None and not diff(parse_pass_text(path, patched, kind=target.kind), target):
+        return patched
+    current = parse_pass_text(path, text, kind=target.kind, infer_uri=False)
+    canonical_file = render_pass_text(current).rstrip("\n") == text.rstrip("\n")
+    if canonical_file and representable(target):
+        return render_pass_text(target)
+    return None
+
+
 def replace_password(text: str, new_password: str) -> Optional[str]:
     """Swap only the password line, keeping the rest of the file verbatim."""
     lines = text.split("\n")

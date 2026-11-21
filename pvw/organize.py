@@ -12,10 +12,10 @@ import posixpath
 import re
 from dataclasses import asdict, dataclass, replace
 from typing import Callable, Dict, List, Optional
-from urllib.parse import urlsplit
 
 from .categories import OTHER, Config, categorize, scope_of
 from .llm import Hint, Ollama
+from .categories import host_of
 from .vaultfmt import is_supported, link_of
 
 PLAN_VERSION = 1
@@ -75,7 +75,7 @@ def _ask_llm(moves: List[Move], items: List[dict], folders: Dict[str, str],
     hints = []
     for n, m in todo:
         uris = _uris(by_id[m.item_id])
-        host = urlsplit(uris[0]).hostname or "" if uris else ""
+        host = host_of(uris[0]) if uris else ""
         folder = posixpath.dirname(m.pass_entry) if m.pass_entry else m.folder
         hints.append(Hint(n, m.name, host, folder))
     answers = llm.classify(hints, cfg.categories, progress) if hints else {}
@@ -88,6 +88,7 @@ def _ask_llm(moves: List[Move], items: List[dict], folders: Dict[str, str],
 
 def write_plan(path: str, moves: List[Move]) -> None:
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600)  # also when overwriting an existing plan
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         json.dump({"version": PLAN_VERSION, "moves": [asdict(m) for m in moves]},
                   f, indent=1, ensure_ascii=False)
@@ -129,12 +130,13 @@ def apply_move(move: Move, items: Dict[str, dict], vault, store=None) -> Applied
     folder_id = vault.ensure_folder(move.new_folder)
     updated = {**item, "name": move.new_name, "folderId": folder_id}
     new_path = ""
-    if store is not None and move.pass_entry and store.exists(move.pass_entry):
+    current = link_of(item)  # trust the live link, not the (editable) plan file
+    if store is not None and current and store.exists(current):
         new_path = f"{move.new_folder}/{move.new_name.replace('/', '_')}"
-        if new_path != move.pass_entry:
+        if new_path != current:
             if store.exists(new_path):
                 return Applied(move, False, f"pass entry {new_path} already exists")
-            store.move(move.pass_entry, new_path)
+            store.move(current, new_path)
             fields = [f for f in item.get("fields") or [] if f.get("name") != "pass_entry"]
             updated = {**updated, "fields": [{"name": "pass_entry", "value": new_path,
                                               "type": 0, "linkedId": None}] + fields}

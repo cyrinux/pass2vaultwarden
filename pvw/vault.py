@@ -51,7 +51,7 @@ class Vault:
             ["bw", *args, "--nointeraction"], input=stdin, capture_output=True, env=self._env
         )
         if p.returncode != 0:
-            err = (p.stderr or p.stdout).decode("utf-8", "replace").strip()[:300]
+            err = p.stderr.decode("utf-8", "replace").strip()[:300] or f"exit {p.returncode}"
             raise VaultError(f"bw {' '.join(args[:2])} failed: {err}")
         return p.stdout
 
@@ -67,6 +67,9 @@ class Vault:
 
     def server(self) -> str:
         return str(self.status().get("serverUrl") or "")
+
+    def account(self) -> str:
+        return str(self.status().get("userId") or "")
 
     def sync(self) -> None:
         self._bw(["sync"])

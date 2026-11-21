@@ -86,9 +86,14 @@ def _field(name: str, value: str, ftype: int) -> dict:
 def _fields_for(item: dict, e: Entry, link: Optional[str]) -> List[dict]:
     old = [f for f in item.get("fields") or [] if isinstance(f, dict)]
     types: Dict[str, int] = {f.get("name"): f.get("type", FIELD_TEXT) for f in old}
-    kept = [copy.deepcopy(f) for f in old if f.get("type") == FIELD_LINKED]
     current_link = link if link is not None else link_of(item)
     head = [_field(LINK_FIELD, current_link, FIELD_TEXT)] if current_link else []
+    if e.kind == "note":  # pass only holds the note body: keep every other field
+        return head + [copy.deepcopy(f) for f in old if f.get("name") != LINK_FIELD]
+    # linked fields and empty-valued fields cannot live in pass: keep them as-is
+    kept = [copy.deepcopy(f) for f in old
+            if f.get("name") != LINK_FIELD
+            and (f.get("type") == FIELD_LINKED or not _value(f).strip())]
     body = [
         _field(k, v, types.get(k, FIELD_HIDDEN if SECRETISH_RE.search(k) else FIELD_TEXT))
         for k, v in e.fields

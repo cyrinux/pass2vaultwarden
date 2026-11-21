@@ -144,7 +144,7 @@ def test_organize_with_pass_mirror(env, tmp_path, capsys):
     assert "personal/http" not in folders
     assert pass_show("Personal/Shopping/amazon.fr").startswith("pw1")
     assert main(["sync", "--check"]) == 0  # state followed the moves: nothing to do
-    links = state.load(state.default_state_path(str(env["store"]), "https://vault.test"))
+    links = state.load(state.default_state_path(str(env["store"]), "https://vault.test|u-1"))
     assert set(links) == {"Personal/Shopping/amazon.fr", "Personal/Network/home"}
     assert "pw1" not in capsys.readouterr().out
 
@@ -158,5 +158,18 @@ def test_conflict_newest_wins_on_first_run(env):
                                     "type": 0}],
                         "login": {"username": None, "password": "vaultside", "uris": []}})
     env["db"].write_text(json.dumps(db))
-    assert sync() == 0
+    assert sync() == 0  # default --prefer ask: unattended run skips the conflict
+    assert by_name(env, "site.example")["login"]["password"] == "vaultside"
+    assert sync("--prefer", "newest") == 0
     assert by_name(env, "site.example")["login"]["password"] == "passside"
+
+
+def test_mass_delete_guard(env):
+    for n in range(12):
+        pass_insert(f"personal/http/s{n}.example", f"pw{n}\n")
+    assert sync() == 0
+    db = vault(env)
+    db["items"] = []
+    env["db"].write_text(json.dumps(db))
+    assert sync("--allow-delete") == 1  # vault listing empty: refused
+    assert pass_show("personal/http/s0.example") == "pw0\n"

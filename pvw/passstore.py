@@ -51,7 +51,7 @@ class PassStore:
         if self._history is not None:
             return self._history
         hist: Dict[str, tuple] = {}
-        if os.path.isdir(os.path.join(self.root, ".git")):
+        if os.path.exists(os.path.join(self.root, ".git")):  # dir, or file for worktrees
             argv = ["git", "-C", self.root, "-c", "core.quotePath=false", "log",
                     "--no-renames", "--format=%x00%ct", "--name-status", "--", "*.gpg"]
             try:
@@ -95,7 +95,11 @@ class PassStore:
 
     # ------------------------------------------------------------ content
     def show(self, path: str) -> str:
-        return self._run(["pass", "show", path]).decode("utf-8", "replace")
+        raw = self._run(["pass", "show", path])
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError as ex:  # never round-trip mangled bytes
+            raise PassError(f"{path}: not valid UTF-8, sync it by hand") from ex
 
     def write(self, path: str, text: str) -> str:
         """Insert/overwrite an entry; returns the new file sha."""

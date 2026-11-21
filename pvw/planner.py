@@ -40,6 +40,8 @@ class Action:
     reason: str = ""
     old_path: str = ""
     link_needed: bool = False
+    pass_sha: str = ""  # sha of the pass file the plan was computed from
+    keep_vault_rev: str = ""  # rename: vault changed too, keep comparing next run
     item: Optional[dict] = field(default=None, repr=False, compare=False)
     from_pass: Optional[Entry] = field(default=None, repr=False, compare=False)
     from_vault: Optional[Entry] = field(default=None, repr=False, compare=False)
@@ -57,7 +59,7 @@ class Snapshot:
 
 @dataclass(frozen=True)
 class Options:
-    prefer: str = "newest"
+    prefer: str = "ask"
     full: bool = False
     metadata_only: bool = False  # never decrypt; report "changed?" instead
 
@@ -94,6 +96,7 @@ class _Pairing:
     pairs: Dict[str, Optional[dict]]
     link_needed: Set[str]
     extra: List[Action]
+    handled_ids: Set[str] = field(default_factory=set)
 
 
 def _pair(snap: Snapshot, live: Dict[str, dict]) -> _Pairing:
@@ -104,11 +107,14 @@ def _pair(snap: Snapshot, live: Dict[str, dict]) -> _Pairing:
     pairs: Dict[str, Optional[dict]] = {}
     extra: List[Action] = []
     for path, items in by_link.items():
+        known = snap.links.get(path)
         ranked = sorted(items, key=lambda i: i.get("revisionDate") or "", reverse=True)
-        pairs[path] = ranked[0]
+        # the item synced last time wins over a newer duplicate (restored copy, re-import)
+        primary = next((i for i in ranked if known and i["id"] == known.item_id), ranked[0])
+        pairs[path] = primary
         extra.extend(
             Action(MANUAL, path, i["id"], reason="duplicate vault item for this pass entry")
-            for i in ranked[1:]
+            for i in ranked if i is not primary
         )
     for path, link in snap.links.items():
         if path in pairs:
@@ -130,14 +136,19 @@ def _detect_renames(snap: Snapshot, pairing: _Pairing) -> List[Action]:
         if old is None:
             continue
         item = pairing.pairs.pop(old)
-        actions.append(Action(RENAME_VAULT, path, item["id"], old_path=old, item=item,
-                              reason=f"renamed in pass from {old}"))
+        prev = snap.links[old]
+        vault_moved_on = (item.get("revisionDate") or "") != prev.vault_rev
+        actions.append(Action(
+            RENAME_VAULT, path, item["id"], old_path=old, item=item, pass_sha=meta.sha,
+            keep_vault_rev=prev.vault_rev if vault_moved_on else "",
+            reason=f"renamed in pass from {old}" + (" (vault changed too)" if vault_moved_on else "")))
+        pairing.handled_ids.add(item["id"])
         pairing.pairs[path] = None  # handled: keep out of pass-only list
     return actions
 
 
 def _match_by_name(snap: Snapshot, live: Dict[str, dict], pairing: _Pairing) -> None:
-    paired_ids = {i["id"] for i in pairing.pairs.values() if i}
+    paired_ids = {i["id"] for i in pairing.pairs.values() if i} | pairing.handled_ids
     for item in live.values():
         if link_of(item) or item["id"] in paired_ids:
             continue
@@ -154,7 +165,8 @@ def _match_by_name(snap: Snapshot, live: Dict[str, dict], pairing: _Pairing) -> 
 def _evaluate_both(path: str, item: dict, meta: PassMeta, link: Optional[Link],
                    linked: bool, opts: Options, read_pass: ReadPass) -> Action:
     rev = item.get("revisionDate") or ""
-    base = dict(path=path, item_id=item["id"], item=item, link_needed=not linked)
+    base = dict(path=path, item_id=item["id"], item=item, link_needed=not linked,
+                pass_sha=meta.sha)
     if is_legacy_attachment(item):
         if link and link.pass_sha != meta.sha:
             return Action(MANUAL, reason="pass changed; vault item is a migrated attachment", **base)
@@ -176,8 +188,11 @@ def _evaluate_both(path: str, item: dict, meta: PassMeta, link: Optional[Link],
     changed = diff(from_pass, from_vault)
     if not changed:
         return Action(RECORD, reason="identical", **base)
-    kind = resolve(pass_changed, vault_changed, meta.mtime, parse_date(rev), opts.prefer)
-    reason = "both sides changed" if pass_changed and vault_changed else ""
+    if link is not None and link.item_id != item["id"]:
+        kind, reason = CONFLICT, "linked to another vault item than last sync"
+    else:
+        kind = resolve(pass_changed, vault_changed, meta.mtime, parse_date(rev), opts.prefer)
+        reason = "both sides changed" if pass_changed and vault_changed else ""
     return Action(kind, changed=changed, reason=reason, from_pass=from_pass,
                   from_vault=from_vault, pass_text=text, **base)
 
@@ -186,7 +201,8 @@ def _evaluate_missing_item(path: str, meta: PassMeta, link: Link,
                            trash: Dict[str, dict]) -> Action:
     where = "trashed" if link.item_id in trash else "deleted"
     if link.pass_sha == meta.sha:
-        return Action(DELETE_PASS, path, link.item_id, reason=f"{where} in vault")
+        return Action(DELETE_PASS, path, link.item_id, reason=f"{where} in vault",
+                      pass_sha=meta.sha)
     return Action(CREATE_VAULT, path, reason=f"vault item {where} but pass changed since")
 
 
@@ -229,10 +245,11 @@ def _leftovers(snap: Snapshot, live: Dict[str, dict], pairing: _Pairing) -> List
             continue
         trashed = trash_by_link.get(path)
         if trashed and parse_date(trashed.get("deletedDate")) > meta.mtime:
-            actions.append(Action(DELETE_PASS, path, trashed["id"], reason="trashed in vault"))
+            actions.append(Action(DELETE_PASS, path, trashed["id"], reason="trashed in vault",
+                                  pass_sha=meta.sha))
         else:
             actions.append(Action(CREATE_VAULT, path, reason="new in pass"))
-    paired_ids = {i["id"] for i in pairing.pairs.values() if i}
+    paired_ids = {i["id"] for i in pairing.pairs.values() if i} | pairing.handled_ids
     taken = set(snap.pass_index) | set(pairing.pairs)
     for item in sorted(live.values(), key=lambda i: item_location(i, snap.folders)):
         if item["id"] in paired_ids or link_of(item) or item.get("organizationId"):
@@ -249,7 +266,9 @@ def _leftovers(snap: Snapshot, live: Dict[str, dict], pairing: _Pairing) -> List
 
 def plan(snap: Snapshot, opts: Options, read_pass: ReadPass, deleted_at: DeletedAt,
          progress: Optional[Callable[[int, int], None]] = None) -> List[Action]:
-    live = {i["id"]: i for i in snap.items if is_supported(i) and not i.get("deletedDate")}
+    # organization (shared) items are never touched: others own them
+    live = {i["id"]: i for i in snap.items
+            if is_supported(i) and not i.get("deletedDate") and not i.get("organizationId")}
     skipped = [
         Action(SKIP, item_location(i, snap.folders), i["id"], reason="unsupported item type")
         for i in snap.items if not is_supported(i)

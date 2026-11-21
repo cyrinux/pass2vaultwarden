@@ -65,8 +65,9 @@ class Ollama:
         req = urllib.request.Request(
             self.base + path, data=json.dumps(payload).encode(),
             headers={"Content-Type": "application/json"}, method="POST")
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # never via a proxy
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            with opener.open(req, timeout=self.timeout) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except (OSError, ValueError) as ex:
             raise LLMError(f"ollama request failed: {ex}") from ex

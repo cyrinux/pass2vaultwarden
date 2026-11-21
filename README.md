@@ -29,11 +29,12 @@ that changed on either side, and can tell a deletion from a creation:
 | situation | action |
 |---|---|
 | pass changed, vault not | push pass → vault (old password kept in the item's history) |
-| vault changed, pass not | pull vault → pass (password-only changes keep the rest of the file verbatim) |
-| both changed / first run | `--prefer newest` (default, git commit time vs revisionDate), `pass`, `vault` or `ask` |
+| vault changed, pass not | pull vault → pass: password/username are patched in place; anything that would lose formatting is refused |
+| both changed / first run | `--prefer ask` (default; skipped when unattended), `newest` (git commit time vs revisionDate), `pass` or `vault` |
 | new on one side | created on the other (vault folder = pass directory) |
 | `pass mv` | vault item relinked (and moved if it still sat in the old folder) |
-| deleted on one side | deleted on the other — only with `--allow-delete` (vault: trash; pass: git history) |
+| deleted on one side | deleted on the other — only with `--allow-delete` (vault: trash; pass: git history); refused above 10 deletions / 20% of the store or when one side looks empty, unless `--force-mass-delete` |
+| shared (organization) items | never touched |
 | migrated attachment notes | not compared; flagged `manual` if the pass entry changes |
 
 Unlock: reuses `$BW_SESSION`, or `--bw-password-cmd 'pass show bitwarden/master'`

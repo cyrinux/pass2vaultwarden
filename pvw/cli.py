@@ -19,6 +19,20 @@ from .passstore import PassError, PassStore
 from .vault import Vault, VaultError
 
 EXIT_OK, EXIT_ERR, EXIT_DRIFT = 0, 1, 2
+MASS_DELETE_MIN, MASS_DELETE_RATIO = 10, 0.2
+
+
+def mass_delete_problem(actions: List[P.Action], snap: P.Snapshot) -> Optional[str]:
+    """Protect against an empty/wrong vault listing or a partial pass checkout."""
+    if snap.links and not snap.items:
+        return "the vault returned no items while pass entries are linked"
+    if snap.links and not snap.pass_index:
+        return "the pass store is empty while vault items are linked"
+    deletions = sum(a.kind in P.DESTRUCTIVE for a in actions)
+    limit = max(MASS_DELETE_MIN, int(MASS_DELETE_RATIO * len(snap.links)))
+    if deletions > limit:
+        return f"{deletions} deletions planned (limit {limit})"
+    return None
 
 
 # ------------------------------------------------------------------ context
@@ -29,7 +43,8 @@ class Ctx:
         self.args = args
         self.store = PassStore(args.store)
         self.vault = Vault.open(args.bw_password_cmd, args.verbose)
-        self.state_path = args.state or state.default_state_path(self.store.root, self.vault.server())
+        self.state_path = args.state or state.default_state_path(
+            self.store.root, f"{self.vault.server()}|{self.vault.account()}")
         self.links = state.load(self.state_path)
 
     def snapshot(self) -> P.Snapshot:
@@ -58,7 +73,8 @@ def cmd_status(args) -> int:
 def cmd_sync(args) -> int:
     ctx = Ctx(args)
     opts = P.Options(prefer=args.prefer, full=args.full)
-    actions = P.plan(ctx.snapshot(), opts, ctx.store.show, ctx.store.deleted_at,
+    snap = ctx.snapshot()
+    actions = P.plan(snap, opts, ctx.store.show, ctx.store.deleted_at,
                      progress=ui.progress("comparing"))
     if args.only:
         wanted = set(args.only.split(","))
@@ -70,6 +86,11 @@ def cmd_sync(args) -> int:
             ui.err("\ndry run: add --apply to perform these changes"
                    + ("" if args.allow_delete else " (deletions also need --allow-delete)"))
         return EXIT_DRIFT if args.check and pending else (EXIT_ERR if counts[P.ERROR] else EXIT_OK)
+    problem = mass_delete_problem(actions, snap)
+    if problem and not args.force_mass_delete:
+        ui.err(f"refusing to apply: {problem}. Check `bw status`/the store, "
+               "or pass --force-mass-delete")
+        return EXIT_ERR
     if not args.yes and not sys.stdin.isatty() and any(a.kind not in (P.RECORD, P.FORGET) for a in pending):
         ui.err("refusing to apply without a terminal; pass --yes")
         return EXIT_ERR
@@ -114,7 +135,13 @@ def _organize_suggest(args, ctx: Ctx) -> int:
     llm = None
     if args.llm:
         llm = Ollama(args.llm_host, args.model, allow_remote=args.llm_allow_remote)
-    moves = organize.suggest(ctx.vault.items(), ctx.vault.folders(), cfg, llm,
+    items = ctx.vault.items()
+    unlinked = sum(1 for i in items if i.get("type") in (1, 2) and not i.get("organizationId")
+                   and not organize.link_of(i))
+    if unlinked:
+        ui.err(f"note: {unlinked} items are not linked to pass yet; run `pvw sync --apply` "
+               "first so moves do not break the matching")
+    moves = organize.suggest(items, ctx.vault.folders(), cfg, llm,
                              progress=ui.progress("llm"), rename=not args.no_rename)
     _print_moves(moves, args.verbose)
     organize.write_plan(args.out, moves)
@@ -126,19 +153,20 @@ def _organize_suggest(args, ctx: Ctx) -> int:
 def _relink_after_move(ctx: Ctx, res: organize.Applied, before: Dict[str, dict],
                        pre_sha: Dict[str, str]) -> None:
     m = res.move
-    link = ctx.links.get(m.pass_entry)
+    old_path = organize.link_of(before[m.item_id])  # live link, not the plan's copy
+    link = ctx.links.get(old_path)
     if not link or link.item_id != m.item_id:
         return
     vault_clean = link.vault_rev == (before[m.item_id].get("revisionDate") or "")
     new_rev = res.revision if vault_clean else link.vault_rev
     if res.new_path:
-        pass_clean = link.pass_sha == pre_sha.get(m.pass_entry)
+        pass_clean = link.pass_sha == pre_sha.get(old_path)
         sha = ctx.store.sha(res.new_path) if pass_clean else link.pass_sha
-        links = {k: v for k, v in ctx.links.items() if k != m.pass_entry}
+        links = {k: v for k, v in ctx.links.items() if k != old_path}
         ctx.save({**links, res.new_path: replace(link, path=res.new_path, pass_sha=sha,
                                                  vault_rev=new_rev)})
     else:
-        ctx.save({**ctx.links, m.pass_entry: replace(link, vault_rev=new_rev)})
+        ctx.save({**ctx.links, old_path: replace(link, vault_rev=new_rev)})
 
 
 def _organize_apply(args, ctx: Ctx) -> int:
@@ -151,8 +179,8 @@ def _organize_apply(args, ctx: Ctx) -> int:
         return EXIT_ERR
     before = {i["id"]: i for i in ctx.vault.items()}
     store = ctx.store if args.pass_too else None
-    pre_sha = {m.pass_entry: ctx.store.sha(m.pass_entry) for m in moves
-               if store and m.pass_entry and ctx.store.exists(m.pass_entry)}
+    live_links = [organize.link_of(before[m.item_id]) for m in moves if m.item_id in before]
+    pre_sha = {p: ctx.store.sha(p) for p in live_links if store and p and ctx.store.exists(p)}
 
     def done(res: organize.Applied) -> None:
         if res.ok:
@@ -217,8 +245,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-v", "--verbose", action="store_true")
     sub = p.add_subparsers(dest="cmd")
 
-    prefer = dict(choices=P.PREFERENCES, default="newest",
-                  help="who wins when both sides changed (default: newest)")
+    prefer = dict(choices=P.PREFERENCES, default="ask",
+                  help="who wins when both sides changed (default: ask; skipped when not interactive)")
     s = sub.add_parser("status", help="what changed since the last sync (no decryption)")
     s.add_argument("--prefer", **prefer)
     s.set_defaults(func=cmd_status)
@@ -229,6 +257,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--prefer", **prefer)
     s.add_argument("--full", action="store_true", help="decrypt and compare every entry")
     s.add_argument("--allow-delete", action="store_true", help="propagate deletions")
+    s.add_argument("--force-mass-delete", action="store_true",
+                   help=f"allow more than {MASS_DELETE_MIN} deletions / 20%% of the store")
     s.add_argument("--only", help="comma list of actions, e.g. push,pull,create-vault")
     s.add_argument("--check", action="store_true", help="exit 2 when out of sync (cron)")
     s.set_defaults(func=cmd_sync)

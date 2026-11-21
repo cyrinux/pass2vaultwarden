@@ -154,10 +154,20 @@ def load_config(path: Optional[str]) -> Config:
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 
 
+def host_of(uri: str) -> str:
+    try:
+        return (urlsplit(uri if "://" in uri else f"https://{uri}").hostname or "").lower()
+    except ValueError:  # malformed URI
+        return ""
+
+
 def _hosts(uris: Sequence[str]) -> List[str]:
     out = []
     for u in uris:
-        host = urlsplit(u if "://" in u else f"https://{u}").hostname or ""
+        try:
+            host = urlsplit(u if "://" in u else f"https://{u}").hostname or ""
+        except ValueError:
+            host = ""
         if host:
             out.append(host.lower())
     return out
